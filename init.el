@@ -8,6 +8,7 @@
 ;;     SPC ff   模糊查找项目文件（双栏 buffer：左列表右预览，可视模式用选中内容做关键词）
 ;;     SPC fg   ripgrep 搜索项目内容（同上，输入即搜）（≈ <leader>fg）
 ;;     SPC p    取光标下的单词、去掉斜杠后查找文件（≈ <leader>p）
+;;     SPC r    最近打开的文件/文件夹（欢迎页上按 1-9/0 或 RET 直达）
 ;;   Git
 ;;     SPC g    git 状态窗口（左列表右 diff，s/u stage/unstage）（≈ <leader>g）
 ;;     SPC d    查看光标处修改块的 diff（git-signs.el）（≈ <leader>d）
@@ -15,15 +16,18 @@
 ;;   其他
 ;;     SPC b    buffer 管理（左列表右预览，DEL/C-d 关闭选中 buffer，未保存时询问）
 ;;     SPC l    开关空白字符可视化（≈ <leader>l）
+;;     文件 / git 状态变化自动刷新（外部改动自动重读，git 状态窗口、
+;;     文件树、git 增删标记在仓库变化时自动刷新）
+;;     M-/      minibuffer 模糊找项目文件，回车把相对路径插入光标处
 ;;     C-s      保存（终端需先 stty -ixon 关掉流控）
 ;;     C-h/j/k/l  在分屏窗口之间移动
 ;;   fuzzy 选择器：直接打字过滤，C-j/C-k 上下选择，回车打开，
 ;;   -/= 水平分屏、\ 垂直分屏，PageUp/PageDown 滚动预览，Esc/C-g 退出
 ;;   文件树（motion state）：j/k 移动，回车/o 打开，TAB 展开折叠，
 ;;   -/= 水平分屏、\ 垂直分屏，r 刷新，q 关闭；git 状态窗口：s/u/r/q 同 vim
-;;   补全列表：C-j/C-k 上下选择
+;;   补全列表：↑/↓ 或 C-j/C-k 上下选择，TAB/RET 上屏，Esc 关闭
 ;;   不用 evil 时的等价键位：C-x t / C-x e / C-x f / C-x g / C-c p / C-c g
-;;   / C-c d / C-c b / C-c l，Shift+方向键切窗口
+;;   / C-c d / C-c b / C-c l / C-c r，Shift+方向键切窗口
 
 ;;; Code:
 
@@ -35,8 +39,9 @@
         ("nongnu" . "https://mirrors.sjtug.sjtu.edu.cn/emacs-elpa/nongnu/")))
 (package-initialize)
 
-;; 唯一的第三方包是 evil；clone 本配置到新机器后首次启动时自动安装
-;; （需要能访问上面的镜像；装不上也不影响其余功能，evil 相关键位自动跳过）
+;; 第三方包只有 evil 和 corfu；clone 本配置到新机器后首次启动时自动安装
+;; （需要能访问上面的镜像；装不上也不影响其余功能，evil 相关键位自动跳过，
+;; corfu 装不上时退回内置的行内补全预览）
 (unless (package-installed-p 'evil)
   (message "首次启动：正在从镜像安装 evil ...")
   (condition-case err
@@ -49,6 +54,8 @@
 
 ;; ===== 基础界面 =====
 (setq inhibit-startup-screen t)           ; 不显示欢迎页
+(setq make-backup-files nil)              ; 不生成 foo~ 备份文件
+(load-theme 'tsdh-dark t)                 ; 内置暗色主题（t = 不再确认安全性）
 (global-display-line-numbers-mode 1)      ; set number
 (setq indicate-empty-lines nil)
 (global-hl-line-mode 1)
@@ -60,27 +67,91 @@
 (setq isearch-lazy-count t
       lazy-highlight-initial-delay 0)
 
-;; ===== 欢迎界面（ASCII 字符画，替代默认欢迎页/目录列表） =====
+;; ===== 欢迎界面（红熊猫像素画 logo，替代默认欢迎页/目录列表） =====
 (setq initial-scratch-message nil)        ; scratch 也保持空白
 
+;; 红熊猫（小熊猫）像素头像的三种颜色
+(defface my/welcome-panda-rust
+  '((t :foreground "#c05f27"))
+  "Rusty fur color of the red panda logo.")
+(defface my/welcome-panda-cream
+  '((t :foreground "#f4e8d8"))
+  "Cream white patches of the red panda logo.")
+(defface my/welcome-panda-dark
+  '((t :foreground "#3a281e"))
+  "Dark parts (ears/eyes/nose) of the red panda logo.")
+
+;; 红熊猫头像像素图：R=锈红毛色 W=奶白斑纹 D=深色（耳朵/眼睛/鼻子） 空格=透明
+(defconst my/welcome-panda-pixels
+  '("    DD              DD    "
+    "   DWWD            DWWD   "
+    "  DWWWD            DWWWD  "
+    "  DWWRRRRRRRRRRRRRRRRWWD  "
+    " RRRRRRRRRRRRRRRRRRRRRRRR "
+    "RRRRRRWWRRRRRRRRRRWWRRRRRR"
+    "RRRRDDDDDDRRRRRRDDDDDDRRRR"
+    "RRRRDDWDDDRRRRRRDDDWDDRRRR"
+    "RRRRRDDRRRWWWWWWRRRDDRRRRR"
+    "RRRRRDDRRWWWWWWWWRRDDRRRRR"
+    "RRRRRRDRWWWDDDDWWWRDRRRRRR"
+    "RRRRRRRRWWWWDDWWWWRRRRRRRR"
+    "  RRRRRRRWWWWWWWWRRRRRRR  "
+    "    RRRRRRWWWWWWRRRRRR    "
+    "      RRRRRRRRRRRRRR      "
+    "        RRRRRRRRRR        ")
+  "Pixel-art red panda head.")
+
+(defun my/welcome--pixel-line (row)
+  "Render pixel ROW (chars R/W/D/space) as a propertized string of blocks."
+  (mapconcat (lambda (ch)
+               (pcase ch
+                 (?R (propertize "█" 'face 'my/welcome-panda-rust))
+                 (?W (propertize "█" 'face 'my/welcome-panda-cream))
+                 (?D (propertize "█" 'face 'my/welcome-panda-dark))
+                 (_  " ")))
+             row ""))
+
+(defconst my/welcome-wordmark
+  '(" ▄▄▄▄▄▄"
+    " █      ▄▄▄▄▄   ▄▄▄    ▄▄▄    ▄▄▄"
+    " █▄▄▄▄▄ █ █ █  ▀   █  █▀  ▀  █   ▀"
+    " █      █ █ █  ▄▀▀▀█  █       ▀▀▀▄"
+    " █▄▄▄▄▄ █ █ █  ▀▄▄▀█  ▀█▄▄▀  ▀▄▄▄▀")
+  "figlet mono9 \"Emacs\" wordmark.")
+
+;; 头像在左、字标在右（垂直居中），拼成完整 logo
 (defconst my/welcome-logo
-  '("███████╗███╗   ███╗ █████╗  ██████╗███████╗"
-    "██╔════╝████╗ ████║██╔══██╗██╔════╝██╔════╝"
-    "█████╗  ██╔████╔██║███████║██║     ███████╗"
-    "██╔══╝  ██║╚██╔╝██║██╔══██║██║     ╚════██║"
-    "███████╗██║ ╚═╝ ██║██║  ██║╚██████╗███████║"
-    "╚══════╝╚═╝     ╚═╝╚═╝  ╚═╝ ╚═════╝╚══════╝")
-  "ASCII art logo for the welcome buffer.")
+  (let* ((panda (mapcar #'my/welcome--pixel-line my/welcome-panda-pixels))
+         (word (mapcar (lambda (l) (propertize l 'face 'font-lock-keyword-face))
+                       my/welcome-wordmark))
+         (height (length panda))
+         (offset (/ (- height (length word)) 2))
+         (lines nil))
+    (dotimes (i height (nreverse lines))
+      (let ((j (- i offset)))
+        (push (string-trim-right
+               (concat (nth i panda) "  "
+                       (if (and (>= j 0) (< j (length word))) (nth j word) "")))
+              lines))))
+  "Red panda head + Emacs wordmark logo for the welcome buffer.")
 
 (defconst my/welcome-hints
   '("SPC e   文件树        SPC ff  查找文件    SPC fg  搜索内容"
     "SPC b   buffer 管理   SPC g   Git 状态    SPC d   修改块 diff"
+    "SPC r   最近打开（下方列表按 1-9/0 或 RET 直达）"
     ""
     "q 关闭本页"))
 
 (defvar welcome-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map "q" (lambda () (interactive) (kill-buffer (current-buffer))))
+    ;; RET 打开光标处的“最近打开”条目
+    (define-key map (kbd "RET") #'push-button)
+    ;; 数字键 1-9/0 直达最近打开的第 1-10 条（定义见下方“最近打开”一节）
+    (dotimes (i 10)
+      (let ((n i))
+        (define-key map (kbd (format "%d" (mod (1+ n) 10)))
+                    (lambda () (interactive) (my/welcome-open-recent n)))))
     map)
   "Keymap for `welcome-mode'.")
 
@@ -105,13 +176,62 @@
     (switch-to-buffer (get-buffer-create "*welcome*"))
     (let ((inhibit-read-only t))
       (erase-buffer)
-      (insert "\n\n\n")
-      (my/welcome--insert-centered my/welcome-logo 'font-lock-keyword-face)
       (insert "\n")
-      (my/welcome--insert-centered my/welcome-hints 'font-lock-comment-face))
+      ;; logo 自带配色，不再统一套 face
+      (my/welcome--insert-centered my/welcome-logo)
+      (insert "\n")
+      (my/welcome--insert-centered my/welcome-hints 'font-lock-comment-face)
+      (my/welcome--insert-recent))
     (welcome-mode)
     (goto-char (point-min))))
 (add-hook 'emacs-startup-hook #'my/open-welcome)
+
+;; ===== 最近打开（≈ VSCode 最近列表，C-c r 或欢迎页数字键直达） =====
+(recentf-mode 1)
+(setq recentf-max-saved-items 20)  ; 多存几条，界面上只显示前 10 个
+;; dired 打开过的目录也记入最近列表（≈ 最近打开的文件夹/工程）
+(add-hook 'dired-mode-hook
+          (lambda () (recentf-add-file (expand-file-name default-directory))))
+
+(defun my/recent-entries ()
+  "Return up to 10 recent files/dirs that still exist on disk."
+  (seq-take (seq-filter #'file-exists-p recentf-list) 10))
+
+(defun my/open-recent ()
+  "Fuzzy-pick a recent file/dir in the minibuffer and open it."
+  (interactive)
+  (find-file (completing-read "最近打开: " recentf-list nil t)))
+(global-set-key (kbd "C-c r") #'my/open-recent)
+
+(defun my/welcome-open-recent (n)
+  "Open the Nth (0-based) entry of `my/recent-entries'."
+  (interactive)
+  (when-let* ((f (nth n (my/recent-entries))))
+    (find-file f)))
+
+(defun my/welcome--insert-recent ()
+  "Insert the recent files/dirs list (1-9/0 shortcuts + RET buttons)."
+  (let ((recent (my/recent-entries)))
+    (when recent
+      (insert "\n")
+      (let* ((i 0)
+             (items (mapcar (lambda (f)
+                              (cons (format "%d" (mod (setq i (1+ i)) 10))
+                                    (abbreviate-file-name f)))
+                            recent))
+             (maxw (apply #'max (mapcar (lambda (it) (+ 4 (string-width (cdr it))))
+                                        items)))
+             (pad (max 0 (/ (- (window-width) maxw) 2))))
+        (my/welcome--insert-centered
+         (list (propertize "── 最近打开 " 'face 'font-lock-comment-face)))
+        (dolist (it items)
+          (insert (make-string pad ?\s)
+                  (propertize (car it) 'face 'font-lock-keyword-face) "  ")
+          (insert-text-button (cdr it)
+                              'action (lambda (b) (find-file (button-get b 'path)))
+                              'path (cdr it)
+                              'follow-link t)
+          (insert "\n"))))))
 
 ;; ===== 缩进：默认 2 空格（≈ shiftwidth/tabstop=2, expandtab） =====
 (setq-default indent-tabs-mode nil
@@ -145,6 +265,14 @@
             (set (make-local-variable var) indent)))))))
 (add-hook 'find-file-hook #'my/detect-indent)
 
+;; ===== TS / TSX / JSX 高亮 =====
+;; 本机 Emacs 编译时未带 tree-sitter，tsx-ts-mode / typescript-ts-mode 不可用；
+;; 用内置的 js-mode / js-jsx-mode（Emacs 27+ 自带 JSX 解析和高亮），
+;; TypeScript 类型注解按普通文本显示，不影响编辑。
+(add-to-list 'auto-mode-alist '("\\.ts\\'"  . js-mode))
+(add-to-list 'auto-mode-alist '("\\.tsx\\'" . js-jsx-mode))
+(add-to-list 'auto-mode-alist '("\\.jsx\\'" . js-jsx-mode))
+
 ;; ===== 补全 =====
 ;; 小窗补全：垂直列表 + flex 模糊匹配（≈ wildmenu / wildmode）
 (fido-vertical-mode 1)
@@ -154,17 +282,72 @@
 (with-eval-after-load 'icomplete
   (define-key icomplete-minibuffer-map (kbd "C-j") #'icomplete-forward-completions)
   (define-key icomplete-minibuffer-map (kbd "C-k") #'icomplete-backward-completions))
-;; 输入即补全：行内预览补全（Emacs 30 内置，≈ 自动触发补全菜单）
-(when (fboundp 'global-completion-preview-mode)
-  (global-completion-preview-mode 1))
+
+;; corfu：光标处弹出 VSCode 式补全列表（方向键/C-j/C-k 选择，TAB/RET 上屏，
+;; Esc 关闭），终端下用 overlay 显示；装不上时退回内置的行内补全预览
+(unless (package-installed-p 'corfu)
+  (message "首次启动：正在从镜像安装 corfu ...")
+  (condition-case err
+      (progn
+        (unless package-archive-contents (package-refresh-contents))
+        (package-install 'corfu))
+    (error (message "corfu 安装失败（%s），退回行内补全预览" err))))
+
+(if (require 'corfu nil t)
+    (progn
+      (setq corfu-auto t               ; 输入即弹出补全列表
+            corfu-auto-delay 0.1
+            corfu-auto-prefix 2        ; 输入 2 个字符后触发
+            corfu-cycle t              ; 列表循环选择
+            corfu-preselect 'first)    ; 预选第一项（VSCode 行为）
+      (global-corfu-mode 1)
+      ;; corfu-map 自带上下方向键；补 C-j/C-k（≈ vimrc 弹窗键位）和 TAB/RET 上屏
+      (keymap-set corfu-map "C-j" #'corfu-next)
+      (keymap-set corfu-map "C-k" #'corfu-previous)
+      (keymap-set corfu-map "TAB" #'corfu-insert)
+      (keymap-set corfu-map "RET" #'corfu-insert))
+  ;; corfu 不可用时的后备：行内预览补全（Emacs 30 内置）
+  (when (fboundp 'global-completion-preview-mode)
+    (global-completion-preview-mode 1)
+    (with-eval-after-load 'completion-preview
+      (keymap-set completion-preview-active-mode-map "C-j" #'completion-preview-next-candidate)
+      (keymap-set completion-preview-active-mode-map "C-k" #'completion-preview-prev-candidate))))
+
+;; markdown / 纯文本没有语言服务器，扫描各打开 buffer 里出现过的单词做补全
+;; （≈ VSCode 的 word-based suggestions），排在各模式自带的补全源之后做兜底，
+;; 这样写 .md 时补全列表也有候选
+(defun my/words-capf ()
+  "Complete words seen in open buffers.
+候选来自所有小于 1MB 的普通编辑 buffer（跳过内部/只读 buffer）。"
+  (when-let* ((bounds (bounds-of-thing-at-point 'symbol))
+              ((> (cdr bounds) (car bounds))))
+    (list (car bounds) (cdr bounds)
+          (completion-table-dynamic
+           (lambda (prefix)
+             (let ((re (concat "\\_<" (regexp-quote prefix) "\\(\\sw\\|\\s_\\)+"))
+                   (words nil))
+               (dolist (buf (buffer-list))
+                 (with-current-buffer buf
+                   (when (and (< (buffer-size) 1000000)
+                              (not (string-prefix-p " " (buffer-name)))
+                              (not (derived-mode-p 'special-mode)))
+                     (save-excursion
+                       (goto-char (point-min))
+                       (while (re-search-forward re nil t)
+                         (push (match-string-no-properties 0) words))))))
+               (delete-dups words)))))))
+
+(add-hook 'completion-at-point-functions #'my/words-capf t)
 
 ;; ===== 自动重读外部修改（≈ autoread + checktime） =====
 ;; buffer 未修改时自动加载磁盘最新内容；两边都改了时保留本地，
 ;; 保存时 Emacs 会询问（等价于 vim 的冲突询问弹窗）
 (global-auto-revert-mode 1)
 (setq auto-revert-interval 1
-      auto-revert-avoid-polling t
-      auto-revert-check-vc-info t)
+      auto-revert-avoid-polling t            ; 优先用文件系统通知（inotify）
+      auto-revert-check-vc-info t            ; git 分支/状态变化也刷新
+      auto-revert-verbose nil                ; 重读时不在 echo area 刷屏
+      global-auto-revert-non-file-buffers t) ; dired 等非文件 buffer 也自动刷新
 
 ;; ===== 空白字符可视化（≈ listchars，C-c l 开关） =====
 (setq whitespace-style '(face tabs tab-mark trailing nbsp nbsp-mark leading)
@@ -200,6 +383,19 @@
 (global-set-key (kbd "C-x g") #'fuzzy-grep)     ; ripgrep 搜索项目内容
 (global-set-key (kbd "C-c b") #'fuzzy-buffers)  ; buffer 管理（C-d 关闭）
 
+;; M-/：minibuffer 模糊搜索项目文件，回车把相对路径插入光标处
+;; （走 fido-vertical-mode + flex，底部弹出补全列表，C-j/C-k 选择）
+(defun my/insert-project-file ()
+  "Fuzzy-find a project file in the minibuffer, insert its relative path at point."
+  (interactive)
+  (let* ((pr (project-current t))
+         (root (project-root pr))
+         (files (mapcar (lambda (f) (file-relative-name f root))
+                        (project-files pr)))
+         (choice (completing-read "插入文件: " files nil t)))
+    (insert choice)))
+(global-set-key (kbd "M-/") #'my/insert-project-file)
+
 ;; C-c p：取光标下的单词、去掉斜杠后模糊查找文件（≈ <leader>p）
 (defun my/find-without-slashes ()
   "Fuzzy-find the symbol at point with all slashes stripped."
@@ -217,6 +413,79 @@
 (require 'git-signs)
 (git-signs-mode 1)
 (global-set-key (kbd "C-c d") #'git-signs-show-hunk)
+
+;; ===== 监听 git / 文件变化，自动刷新 =====
+;; 文件内容本身由上面的 global-auto-revert-mode 重读；
+;; 这里负责“仓库状态”层面的刷新：Emacs 空闲时每 2 秒对当前打开的仓库
+;; 跑一次 git status，输出指纹变了才刷新，避免无意义地重绘：
+;;   - git 状态窗口（lisp/git-status.el）
+;;   - 文件树（保留已展开的目录）
+;;   - 可见 buffer 的 git 增删标记（stage/unstage 会改变对比基准）
+(defvar my/watch-status-hash (make-hash-table :test #'equal)
+  "仓库根目录 -> 上次 git status 输出的 md5 指纹。")
+
+(defun my/watch-repo-root ()
+  "Return the normalized git root for the current buffer, or nil."
+  (when-let* ((file buffer-file-name)
+              (root (vc-git-root file)))
+    (directory-file-name (expand-file-name root))))
+
+(defun my/watch-refresh-repo (root)
+  "Refresh git status window / file tree / git signs for repo ROOT."
+  ;; 1. git 状态窗口（只在该窗口正显示这个仓库时）
+  (when-let* ((buf (get-buffer git-status-buffer-name)))
+    (with-current-buffer buf
+      (when (equal git-status--root root)
+        (git-status--refresh-list))))
+  (dolist (buf (buffer-list))
+    (with-current-buffer buf
+      ;; 2. 文件树：project-tree-refresh 会清空展开状态，刷新后恢复
+      (when (and (derived-mode-p 'project-tree-mode)
+                 (equal project-tree--root root)
+                 (get-buffer-window buf))
+        (let ((expanded project-tree--expanded))
+          (project-tree-refresh)
+          (setq project-tree--expanded expanded)
+          (project-tree--refresh)))))
+  ;; 3. 可见 buffer 的 git 增删标记
+  (dolist (win (window-list))
+    (with-current-buffer (window-buffer win)
+      (when-let* ((file buffer-file-name)
+                  (broot (my/watch-repo-root)))
+        (when (equal broot root)
+          (git-signs-update))))))
+
+(defun my/watch-check ()
+  "Check watched repos; refresh when `git status' output changed."
+  ;; minibuffer 正在用时跳过，避免刷新打断正在输入的命令
+  (unless (active-minibuffer-window)
+    (let ((roots nil))
+      (when-let* ((buf (get-buffer git-status-buffer-name)))
+        (when (buffer-live-p buf)
+          (with-current-buffer buf
+            (when git-status--root (push git-status--root roots)))))
+      (dolist (buf (buffer-list))
+        (with-current-buffer buf
+          (when (and (derived-mode-p 'project-tree-mode)
+                     project-tree--root
+                     (get-buffer-window buf))
+            (push project-tree--root roots))))
+      (when-let* ((root (my/watch-repo-root)))
+        (push root roots))
+      (dolist (root (delete-dups roots))
+        (condition-case nil
+            (let* ((default-directory root)
+                   (out (with-temp-buffer
+                          (when (zerop (process-file "git" nil t nil
+                                                     "status" "--porcelain"))
+                            (buffer-string))))
+                   (new (and out (md5 out)))
+                   (old (gethash root my/watch-status-hash)))
+              (when (and new (not (equal new old)))
+                (puthash root new my/watch-status-hash)
+                (my/watch-refresh-repo root)))
+          (error nil))))))
+(run-with-idle-timer 2 t #'my/watch-check)
 
 ;; ===== 状态栏显示当前行 git blame（光标停留约 1 秒后更新） =====
 (defvar-local my/blame-info ""
@@ -306,6 +575,14 @@
   (evil-set-initial-state 'fuzzy-mode 'emacs)
   ;; 欢迎页只读展示，motion state（q 关闭）
   (evil-set-initial-state 'welcome-mode 'motion)
+  ;; 欢迎页“最近打开”：motion 状态下数字键默认被 evil 当 count 前缀，
+  ;; RET 是 evil-ret，这里显式覆盖为打开第 1-10 条 / 打开光标处条目
+  (evil-define-key* 'motion welcome-mode-map (kbd "RET") #'push-button)
+  (dotimes (i 10)
+    (let ((n i))
+      (evil-define-key* 'motion welcome-mode-map
+        (kbd (format "%d" (mod (1+ n) 10)))
+        (lambda () (interactive) (my/welcome-open-recent n)))))
   (with-eval-after-load 'project-tree
     (evil-define-key* 'motion project-tree-mode-map
       (kbd "RET") #'project-tree-open
@@ -335,6 +612,8 @@
   (define-key evil-motion-state-map (kbd "C-l") #'windmove-right)
   ;; 插入模式下 C-s 保存（≈ vimrc 的 inoremap）
   (define-key evil-insert-state-map (kbd "C-s") #'save-buffer)
+  ;; 插入模式下 M-/ 模糊找文件并插入路径（覆盖 evil 的补全键位）
+  (define-key evil-insert-state-map (kbd "M-/") #'my/insert-project-file)
 
   ;; gc 注释/解注释（支持 gc{motion}、可视模式 gc、gcc 注释当前行）
   (evil-define-operator my/evil-comment (beg end)
@@ -370,6 +649,7 @@
   (define-key my/leader-f-map (kbd "f") #'my/leader-find-file)   ; 模糊找文件
   (define-key my/leader-f-map (kbd "g") #'my/leader-grep)        ; rg 搜内容
   (define-key my/leader-map (kbd "p") #'my/find-without-slashes) ; 去斜杠查找
+  (define-key my/leader-map (kbd "r") #'my/open-recent)          ; 最近打开
   (define-key my/leader-map (kbd "g") #'git-status-toggle)       ; git 状态窗口
   (define-key my/leader-map (kbd "b") #'fuzzy-buffers)           ; buffer 管理
   (define-key my/leader-map (kbd "l") #'whitespace-mode)         ; 空白字符显示
@@ -383,7 +663,7 @@
  ;; If you edit it by hand, you could mess it up, so be careful.
  ;; Your init file should contain only one such instance.
  ;; If there is more than one, they won't work right.
- '(package-selected-packages '(evil)))
+ '(package-selected-packages '(corfu evil)))
 (custom-set-faces
  ;; custom-set-faces was added by Custom.
  ;; If you edit it by hand, you could mess it up, so be careful.

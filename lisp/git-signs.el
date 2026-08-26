@@ -8,7 +8,8 @@
 ;; 纯 Elisp 实现的 vim GitSigns 那套功能（对应 ~/.vimrc 的同名段落）：
 ;;
 ;;   在行号左侧的 margin 用颜色标出当前 buffer 相对 git 暂存区的变化：
-;;     绿色 + = 新增行，黄色 ~ = 修改行（未跟踪文件所有行标记为新增）
+;;     绿色 + = 新增行，黄色 ~ = 修改行，红色 - = 删除点（锚定在删除位置前的行）
+;;     （未跟踪文件所有行标记为新增）
 ;;   更新时机：打开文件、保存文件后立即刷新；编辑停止约 0.3 秒后自动刷新
 ;;   M-x git-signs-show-hunk 在光标所在的修改块显示 diff 预览（q 关闭）
 ;;
@@ -33,6 +34,11 @@
 (defface git-signs-change
   '((t :foreground "yellow"))
   "Face for changed lines."
+  :group 'git-signs)
+
+(defface git-signs-delete
+  '((t :foreground "red"))
+  "Face for deletion anchors."
   :group 'git-signs)
 
 (defvar-local git-signs--hunks nil
@@ -113,12 +119,15 @@ Each group is (:first N :last N :type add/change/del :lines (..))."
                     :lines (list line))
               hunks)
         (setq cur (car hunks)))
-       ((and cur (not (string-match-p "^[+-]\\{3\\}" line)))
+       ;; cur 非 nil 说明已进入 hunk 内容区（---/+++ 文件头在第一个 @@ 之前，
+       ;; 不需要在这里排除），所有行都计入统计，否则增删 "---"/"+++" 开头的
+       ;; 内容行（如 markdown 分隔线）会被误丢，导致标记缺失
+       (cur
         (plist-put cur :lines (append (plist-get cur :lines) (list line))))))
     ;; hunk 内部按上下文行分隔成若干变化组：
-    ;;   只有 '+' 行       = 新增（绿色）
-    ;;   既有 '-' 又有 '+' = 修改（黄色）
-    ;;   只有 '-' 行       = 删除，锚定在删除点前的行，仅记录供 diff 预览
+    ;;   只有 '+' 行       = 新增（绿色 +）
+    ;;   既有 '-' 又有 '+' = 修改（黄色 ~）
+    ;;   只有 '-' 行       = 删除（红色 -），锚定在删除点前的行
     (let ((groups nil))
       (dolist (h (nreverse hunks))
         (let ((new (if (zerop (plist-get h :new-n))
@@ -153,14 +162,24 @@ Each group is (:first N :last N :type add/change/del :lines (..))."
 
 ;;; Sign rendering
 
+(defun git-signs--set-margin (width)
+  "Set `left-margin-width' to WIDTH and force visible windows to pick it up.
+设置 left-margin-width 不会立即影响已显示的窗口（elisp 手册 Display
+Margins 一节），必须 set-window-buffer 强制刷新，否则在已打开的 buffer
+里第一次出现/消失标记时 margin 不会更新，表现为“标记看不到”。"
+  (unless (eq left-margin-width width)
+    (setq-local left-margin-width width)
+    (dolist (win (get-buffer-window-list nil nil t))
+      (set-window-buffer win (current-buffer)))))
+
 (defun git-signs--clear ()
   "Remove all sign overlays from the current buffer."
   (mapc #'delete-overlay git-signs--overlays)
   (setq git-signs--overlays nil)
-  (setq-local left-margin-width 0))
+  (git-signs--set-margin 0))
 
 (defun git-signs--place (first last type)
-  "Put a margin sign on lines FIRST..LAST; TYPE is `add' or `change'."
+  "Put a margin sign on lines FIRST..LAST; TYPE is `add', `change' or `del'."
   (save-excursion
     (goto-char (point-min))
     (forward-line (1- first))
@@ -172,10 +191,14 @@ Each group is (:first N :last N :type add/change/del :lines (..))."
                        (propertize
                         " " 'display
                         `((margin left-margin)
-                          ,(propertize (if (eq type 'add) "+" "~")
-                                       'face (if (eq type 'add)
-                                                 'git-signs-add
-                                               'git-signs-change)))))
+                          ,(propertize (pcase type
+                                         ('add "+")
+                                         ('change "~")
+                                         ('del "-"))
+                                       'face (pcase type
+                                               ('add 'git-signs-add)
+                                               ('change 'git-signs-change)
+                                               ('del 'git-signs-delete))))))
           (push ov git-signs--overlays))
         (forward-line 1)))))
 
@@ -217,12 +240,11 @@ Each group is (:first N :last N :type add/change/del :lines (..))."
                                     :lines (plist-get g :lines)))
                             groups))
               (dolist (g groups)
-                (unless (eq (plist-get g :type) 'del)
-                  (git-signs--place (plist-get g :first)
-                                    (plist-get g :last)
-                                    (plist-get g :type))))))
+                (git-signs--place (plist-get g :first)
+                                  (plist-get g :last)
+                                  (plist-get g :type)))))
           (when git-signs--hunks
-            (setq-local left-margin-width 1)))))))
+            (git-signs--set-margin 1)))))))
 
 (defun git-signs--schedule (&rest _)
   "Debounce `git-signs-update' after edits (≈ 0.3s)."

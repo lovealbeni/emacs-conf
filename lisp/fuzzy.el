@@ -11,7 +11,8 @@
 ;;   M-x fuzzy-grep     ripgrep 搜索项目内容（输入即搜）
 ;;   M-x fuzzy-buffers  buffer 管理：预览、切换、快速关闭
 ;;
-;; 布局：左侧列表（输入即过滤），右侧实时预览。
+;; 布局：文件/内容搜索是整屏双栏；buffer 管理是底部弹出面板（≈ 对话框，
+;; 不打乱当前窗口布局）。左侧列表（输入即过滤），右侧实时预览。
 ;; 按键（列表 buffer 内，直接打字即输入关键词）：
 ;;   C-j / C-k（或方向键）上下选择，回车当前窗口打开
 ;;   - / = 水平分屏打开，\ 垂直分屏打开（与 vimrc 一致，因此关键词里打不出 -、= 和 \）
@@ -314,15 +315,16 @@ Modified buffers ask whether to save first: y=保存并关闭 n=不保存直接�
             (data (cdr entry))
             (root fuzzy--root))
         (fuzzy-quit)
+        ;; 分屏对所有类型生效（buffer 管理也支持 - / = / \）
+        (pcase how
+          ('below (select-window (split-window-below)))
+          ('right (select-window (split-window-right))))
         (pcase kind
           ('buffers
            (switch-to-buffer data))
           (_
            (let ((file (expand-file-name
                         (if (eq kind 'grep) (car data) data) root)))
-             (pcase how
-               ('below (select-window (split-window-below)))
-               ('right (select-window (split-window-right))))
              (find-file file)
              (when (eq kind 'grep)
                (goto-char (point-min))
@@ -390,12 +392,21 @@ Modified buffers ask whether to save first: y=保存并关闭 n=不保存直接�
 ;;; Entry points
 
 (defun fuzzy--start (kind &optional initial)
-  "Start a fuzzy selector of KIND, optionally with INITIAL query."
+  "Start a fuzzy selector of KIND, optionally with INITIAL query.
+buffer 管理用底部弹出面板（≈ 对话框，不打乱当前窗口布局），
+文件/内容搜索用整屏双栏。"
   (let ((config (current-window-configuration))
         (root (project-tree--detect-root)))
     (when (get-buffer fuzzy--buffer-name)
       (kill-buffer fuzzy--buffer-name))
-    (delete-other-windows)
+    (if (eq kind 'buffers)
+        ;; buffer 管理：底部弹出面板（≈ 对话框，不打乱当前布局，退出时
+        ;; set-window-configuration 恢复）。不用 side window——side window
+        ;; 及其父窗口不允许再分裂，放不下右侧预览窗
+        (select-window (split-window (frame-root-window)
+                                     (- (floor (* 0.4 (frame-height))))
+                                     'below))
+      (delete-other-windows))
     (switch-to-buffer (get-buffer-create fuzzy--buffer-name))
     (fuzzy-mode)
     (setq fuzzy--kind kind
