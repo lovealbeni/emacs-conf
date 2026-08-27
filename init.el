@@ -260,18 +260,18 @@
       (when indent
         (setq-local tab-width indent)
         (dolist (var '(c-basic-offset js-indent-level css-indent-offset
-                       sh-basic-offset python-indent-offset))
+                       sh-basic-offset python-indent-offset
+                       typescript-ts-mode-indent-offset))
           (when (boundp var)
             (set (make-local-variable var) indent)))))))
 (add-hook 'find-file-hook #'my/detect-indent)
 
 ;; ===== TS / TSX / JSX 高亮 =====
-;; 本机 Emacs 编译时未带 tree-sitter，tsx-ts-mode / typescript-ts-mode 不可用；
-;; 用内置的 js-mode / js-jsx-mode（Emacs 27+ 自带 JSX 解析和高亮），
-;; TypeScript 类型注解按普通文本显示，不影响编辑。
-(add-to-list 'auto-mode-alist '("\\.ts\\'"  . js-mode))
-(add-to-list 'auto-mode-alist '("\\.tsx\\'" . js-jsx-mode))
-(add-to-list 'auto-mode-alist '("\\.jsx\\'" . js-jsx-mode))
+;; tree-sitter 语法树高亮（Emacs 31 自带 typescript-ts-mode / tsx-ts-mode，
+;; 语法文件由 treesit-install-language-grammar 编译安装在 ~/.emacs.d/tree-sitter/）
+(add-to-list 'auto-mode-alist '("\\.ts\\'"  . typescript-ts-mode))
+(add-to-list 'auto-mode-alist '("\\.tsx\\'" . tsx-ts-mode))
+(add-to-list 'auto-mode-alist '("\\.jsx\\'" . tsx-ts-mode))
 
 ;; ===== 补全 =====
 ;; 小窗补全：垂直列表 + flex 模糊匹配（≈ wildmenu / wildmode）
@@ -663,7 +663,7 @@
  ;; If you edit it by hand, you could mess it up, so be careful.
  ;; Your init file should contain only one such instance.
  ;; If there is more than one, they won't work right.
- '(package-selected-packages '(corfu evil)))
+ '(package-selected-packages '(corfu evil typescript-mode)))
 (custom-set-faces
  ;; custom-set-faces was added by Custom.
  ;; If you edit it by hand, you could mess it up, so be careful.

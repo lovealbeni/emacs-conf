@@ -365,10 +365,11 @@ Modified buffers ask whether to save first: y=保存并关闭 n=不保存直接�
 (defvar fuzzy-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map [remap self-insert-command] #'fuzzy--self-insert)
-    ;; special-mode 父 map 里 q/g/z 占了可打印键，改回输入字符
+    ;; special-mode 父 map 里 q/g/z/h 占了可打印键，改回输入字符
     (define-key map "q" #'fuzzy--self-insert)
     (define-key map "g" #'fuzzy--self-insert)
     (define-key map "z" #'fuzzy--self-insert)
+    (define-key map "h" #'fuzzy--self-insert)
     (define-key map (kbd "DEL") #'fuzzy--del)
     (define-key map (kbd "<deletechar>") #'fuzzy--del)  ; Del 键（向前删除）同 Backspace
     (define-key map (kbd "RET") #'fuzzy-accept)
