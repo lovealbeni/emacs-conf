@@ -4,6 +4,9 @@ eln-cache/
 auto-save-list/
 games/
 projects
+url/
+recentf
+tramp
 *.elc
 *~
 \#*\#
