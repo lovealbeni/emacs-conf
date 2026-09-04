@@ -18,6 +18,7 @@
 ;;   - / = 水平分屏打开，\ 垂直分屏打开（与 vimrc 一致，因此关键词里打不出 -、= 和 \）
 ;;   DEL / C-d 关闭选中的 buffer（仅 fuzzy-buffers；有未保存修改时询问是否保存）
 ;;   PageUp / PageDown 滚动右侧预览，Backspace 删字符，Esc / C-g 退出
+;;   TAB 在模糊 / 严格匹配之间切换（标题栏会显示当前模式）
 ;;
 ;; 纯 Elisp 实现；文件名列表和内容搜索走 rg，没有 rg 时文件名退回项目扫描。
 
@@ -45,6 +46,9 @@
   "Window configuration to restore on quit.")
 (defvar-local fuzzy--grep-timer nil
   "Debounce timer for rg searches.")
+(defvar-local fuzzy--strict nil
+  "Non-nil means strict matching: substring for files, fixed-string for rg.
+Nil means fuzzy matching: subsequence scoring for files, rg regex for grep.")
 
 ;;; Candidate collection
 
@@ -80,28 +84,38 @@
 ;;; Matching
 
 (defun fuzzy--filter (query items)
-  "Fuzzy-filter ITEMS by QUERY (subsequence scoring from project-tree)."
+  "Filter ITEMS by QUERY.
+模糊模式用 project-tree 的子序列打分排序；严格模式按子串过滤
+（忽略大小写），保持原有顺序。"
   (if (string-empty-p query)
       (seq-take items fuzzy--max)
-    (let (scored)
-      (dolist (item items)
-        (let ((s (project-tree--fuzzy-score query (car item))))
-          (when s (push (cons s item) scored))))
-      (seq-take
-       (mapcar #'cdr (sort scored (lambda (a b) (> (car a) (car b)))))
-       fuzzy--max))))
+    (if fuzzy--strict
+        (let ((case-fold-search t)
+              (re (regexp-quote query)))
+          (seq-take (seq-filter (lambda (item) (string-match-p re (car item)))
+                                items)
+                    fuzzy--max))
+      (let (scored)
+        (dolist (item items)
+          (let ((s (project-tree--fuzzy-score query (car item))))
+            (when s (push (cons s item) scored))))
+        (seq-take
+         (mapcar #'cdr (sort scored (lambda (a b) (> (car a) (car b)))))
+         fuzzy--max)))))
 
 (defun fuzzy--run-grep (query)
-  "Run rg for QUERY, return (DISPLAY . (FILE . LINE)) entries."
+  "Run rg for QUERY, return (DISPLAY . (FILE . LINE)) entries.
+严格模式加 --fixed-strings 按字面量匹配；模糊模式用 rg 默认正则。"
   (if (or (< (length query) 2) (not (executable-find "rg")))
       nil
     (let ((default-directory fuzzy--root)
           (out nil))
-      (dolist (line (process-lines
-                     "rg" "--vimgrep" "--no-heading" "--smart-case"
-                     "--hidden" "--glob" "!.git"
-                     "--max-count" (number-to-string fuzzy--max)
-                     "--" query))
+      (dolist (line (apply #'process-lines
+                           "rg" "--vimgrep" "--no-heading" "--smart-case"
+                           "--hidden" "--glob" "!.git"
+                           "--max-count" (number-to-string fuzzy--max)
+                           (append (and fuzzy--strict '("--fixed-strings"))
+                                   (list "--" query))))
         (when (string-match "^\\([^:]+\\):\\([0-9]+\\):\\([0-9]+\\):\\(.*\\)$"
                             line)
           (push (cons (format "%s:%s: %s"
@@ -117,11 +131,12 @@
 
 (defun fuzzy--title ()
   "Return the header line text for the current session."
-  (format " %s: %s "
+  (format " %s [%s]: %s "
           (pcase fuzzy--kind
             ('files "文件")
             ('grep "内容")
             ('buffers "Buffer"))
+          (if fuzzy--strict "严格" "模糊")
           fuzzy--query))
 
 (defun fuzzy--render ()
@@ -257,6 +272,13 @@
     (setq fuzzy--query (substring fuzzy--query 0 -1))
     (fuzzy--schedule-update)))
 
+(defun fuzzy-toggle-strict ()
+  "Toggle between fuzzy and strict matching, then re-run the search."
+  (interactive)
+  (setq fuzzy--strict (not fuzzy--strict))
+  (fuzzy--schedule-update)
+  (message "匹配模式：%s" (if fuzzy--strict "严格" "模糊")))
+
 (defun fuzzy-next ()
   "Move selection down."
   (interactive)
@@ -371,6 +393,7 @@ Modified buffers ask whether to save first: y=保存并关闭 n=不保存直接�
     (define-key map "z" #'fuzzy--self-insert)
     (define-key map "h" #'fuzzy--self-insert)
     (define-key map (kbd "DEL") #'fuzzy--del)
+    (define-key map (kbd "TAB") #'fuzzy-toggle-strict)
     (define-key map (kbd "<deletechar>") #'fuzzy--del)  ; Del 键（向前删除）同 Backspace
     (define-key map (kbd "RET") #'fuzzy-accept)
     (define-key map (kbd "C-j") #'fuzzy-next)
@@ -412,6 +435,7 @@ buffer 管理用底部弹出面板（≈ 对话框，不打乱当前窗口布局
     (fuzzy-mode)
     (setq fuzzy--kind kind
           fuzzy--query (or initial "")
+          fuzzy--strict nil
           fuzzy--config config
           fuzzy--root root
           default-directory root

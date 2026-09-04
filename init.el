@@ -10,21 +10,24 @@
 ;;     SPC p    取光标下的单词、去掉斜杠后查找文件（≈ <leader>p）
 ;;     SPC r    最近打开的文件/文件夹（欢迎页上按 1-9/0 或 RET 直达）
 ;;   Git
-;;     SPC g    git 状态窗口（左列表右 diff，s/u stage/unstage）（≈ <leader>g）
+;;     SPC g    git 状态窗口（左状态列表，右侧暂存区│工作区左右对照 diff，可直接编辑）（≈ <leader>g）
 ;;     SPC d    查看光标处修改块的 diff（git-signs.el）（≈ <leader>d）
+;;     SPC D    当前文件左右对照 diff（ediff：左暂存区右工作区，可直接编辑）
 ;;     状态栏右侧显示当前行 git blame（光标停留约 1 秒后更新）
 ;;   其他
 ;;     SPC b    buffer 管理（左列表右预览，DEL/C-d 关闭选中 buffer，未保存时询问）
 ;;     SPC l    开关空白字符可视化（≈ <leader>l）
 ;;     文件 / git 状态变化自动刷新（外部改动自动重读，git 状态窗口、
 ;;     文件树、git 增删标记在仓库变化时自动刷新）
-;;     M-/      minibuffer 模糊找项目文件，回车把相对路径插入光标处
+;;     M-/      当前目录下即时模糊匹配文件名（≥2 字符触发，前 5 条），回车插入路径
 ;;     C-s      保存（终端需先 stty -ixon 关掉流控）
 ;;     C-h/j/k/l  在分屏窗口之间移动
-;;   fuzzy 选择器：直接打字过滤，C-j/C-k 上下选择，回车打开，
+;;   fuzzy 选择器：直接打字过滤，C-j/C-k 上下选择，回车打开，TAB 切换
+;;   模糊/严格匹配（标题栏显示当前模式），
 ;;   -/= 水平分屏、\ 垂直分屏，PageUp/PageDown 滚动预览，Esc/C-g 退出
 ;;   文件树（motion state）：j/k 移动，回车/o 打开，TAB 展开折叠，
-;;   -/= 水平分屏、\ 垂直分屏，r 刷新，q 关闭；git 状态窗口：s/u/r/q 同 vim
+;;   -/= 水平分屏、\ 垂直分屏，a 新建文件/目录，d 删除，R 重命名/移动，
+;;   r 刷新，q 关闭；git 状态窗口：s/u/r/q 同 vim
 ;;   补全列表：↑/↓ 或 C-j/C-k 上下选择，TAB/RET 上屏，Esc 关闭
 ;;   不用 evil 时的等价键位：C-x t / C-x e / C-x f / C-x g / C-c p / C-c g
 ;;   / C-c d / C-c b / C-c l / C-c r，Shift+方向键切窗口
@@ -383,17 +386,85 @@
 (global-set-key (kbd "C-x g") #'fuzzy-grep)     ; ripgrep 搜索项目内容
 (global-set-key (kbd "C-c b") #'fuzzy-buffers)  ; buffer 管理（C-d 关闭）
 
-;; M-/：minibuffer 模糊搜索项目文件，回车把相对路径插入光标处
-;; （走 fido-vertical-mode + flex，底部弹出补全列表，C-j/C-k 选择）
+;; M-/：在当前 buffer 所在目录下即时模糊搜索文件，不预扫文件；
+;; 在 minibuffer 输入至少 my/insert-file-min-chars 个字符后才用
+;; rg + grep 做即时模糊匹配，只取匹配度最高的前 5 条，
+;; 回车把路径插入光标处。
+;; （走 fido-vertical-mode，底部弹出补全列表，C-j/C-k 选择）
+(defcustom my/insert-file-min-chars 2
+  "M-/ 搜索文件时，至少输入这么多个字符才开始匹配。"
+  :type 'integer)
+
+(defun my/fuzzy-file-matches (dir input)
+  "Return at most 5 files under DIR whose paths fuzzily match INPUT.
+大小写不敏感。 INPUT 不足 my/insert-file-min-chars 个字符时不搜索。
+匹配分两步：先用 grep -F 找路径中连续包含 INPUT 的文件（最相关），
+没有命中再退化为模糊匹配（INPUT 的每个字符按顺序出现即可）。
+命中后按路径长度升序（短路径优先）取前 5 条。
+注意不能在 grep 后接 head 截断：大目录下前 N 条只是 rg 遍历顺序的
+前 N 个，目标文件很可能根本进不了候选。"
+  (when (>= (length input) my/insert-file-min-chars)
+    (let* ((default-directory (file-name-as-directory (expand-file-name dir)))
+           (run (lambda (args)
+                  (split-string
+                   (shell-command-to-string
+                    (format "rg --files 2>/dev/null | grep -i %s" args))
+                   "\n" t)))
+           (files (or (funcall run (format "-F -- %s"
+                                           (shell-quote-argument input)))
+                      (funcall run (format "-E -- %s"
+                                           (shell-quote-argument
+                                            (mapconcat
+                                             (lambda (c) (regexp-quote (string c)))
+                                             (string-to-list input) ".*"))))))
+           (files (sort files (lambda (a b) (< (length a) (length b))))))
+      (if (> (length files) 5)
+          (list (nth 0 files) (nth 1 files) (nth 2 files)
+                (nth 3 files) (nth 4 files))
+        files))))
+
 (defun my/insert-project-file ()
-  "Fuzzy-find a project file in the minibuffer, insert its relative path at point."
+  "在当前 buffer 所在目录下即时模糊搜索文件，回车把路径插入光标处。
+不预先遍历文件列表；输入至少 my/insert-file-min-chars 个字符后
+才开始匹配，最多列 5 条。 插入的路径相对当前目录。"
   (interactive)
-  (let* ((pr (project-current t))
-         (root (project-root pr))
-         (files (mapcar (lambda (f) (file-relative-name f root))
-                        (project-files pr)))
-         (choice (completing-read "插入文件: " files nil t)))
-    (insert choice)))
+  (unless (executable-find "rg")
+    (user-error "需要安装 ripgrep (rg)"))
+  (let* ((dir (expand-file-name default-directory))
+         ;; 不能用 completion-table-dynamic：它会把 rg 的结果包装成列表再
+         ;; 交给 all-completions 过滤，Emacs 31 起列表候选只保留
+         ;; “以输入开头”的，子目录文件会被全部丢掉。
+         ;; 这里直接写“编程式补全表”（函数表），候选原样受信任。
+         (table (lambda (string pred action)
+                  (cond
+                   ((eq action 'metadata)
+                    ;; display/cycle-sort-function 设为 identity，
+                    ;; 保留 my/fuzzy-file-matches 排好的相关度顺序，
+                    ;; 不让 flex 按自己的分数重排。
+                    '(metadata (category . file)
+                               (display-sort-function . identity)
+                               (cycle-sort-function . identity)))
+                   ((eq (car-safe action) 'boundaries) nil) ; 默认边界 (0 . 0)
+                   (t
+                    ;; 关键：fido 的补全风格只有 flex，flex 会先按
+                    ;; completion-boundaries 切出前缀（默认边界 → 空前缀），
+                    ;; 再拿空前缀调 all-completions 要候选、自己打分。
+                    ;; 也就是说本表收到的 string 永远是 ""，真实输入只能
+                    ;; 自己从 minibuffer 里取。 取到后交给 rg 匹配，
+                    ;; 返回的少数候选再由 flex 打分排序，完全兼容标准
+                    ;; 补全流程（base-size=0，RET 才能正确替换输入退出）。
+                    (let* ((query (if (minibufferp (current-buffer))
+                                      (minibuffer-contents)
+                                    string))
+                           (matches (my/fuzzy-file-matches dir query)))
+                      (cond
+                       ((null action) (or (try-completion query matches)
+                                          query))
+                       ((eq action t) matches)
+                       (t (and (member query matches) t))))))))
+         (choice (completing-read "插入文件: " table)))
+    (when (and choice (not (string-empty-p choice)))
+      (insert choice))))
 (global-set-key (kbd "M-/") #'my/insert-project-file)
 
 ;; C-c p：取光标下的单词、去掉斜杠后模糊查找文件（≈ <leader>p）
@@ -406,6 +477,7 @@
 (global-set-key (kbd "C-c p") #'my/find-without-slashes)
 
 ;; ===== Git 状态窗口（自定义包，C-c g 开关） =====
+(require 'git-ediff)
 (require 'git-status)
 (global-set-key (kbd "C-c g") #'git-status-toggle)
 
@@ -592,12 +664,16 @@
       "="         #'project-tree-open-other-window
       "\\"        #'project-tree-open-other-window-vertical
       "r"         #'project-tree-refresh
+      "a"         #'project-tree-add
+      "d"         #'project-tree-delete
+      "R"         #'project-tree-rename
       "q"         #'quit-window))
   (with-eval-after-load 'git-status
     (evil-define-key* 'motion git-status-mode-map
       (kbd "RET") #'git-status-open-file
       "s"         #'git-status-stage
       "u"         #'git-status-unstage
+      "D"         #'git-status-ediff
       "r"         #'git-status-refresh
       "q"         #'git-status-quit))
 
@@ -614,6 +690,28 @@
   (define-key evil-insert-state-map (kbd "C-s") #'save-buffer)
   ;; 插入模式下 M-/ 模糊找文件并插入路径（覆盖 evil 的补全键位）
   (define-key evil-insert-state-map (kbd "M-/") #'my/insert-project-file)
+
+  ;; + / _ 调整当前窗口大小（≈ vimrc 的 resize）：优先调整高度，
+  ;; 高度不可调（只有左右分屏）时调整宽度；支持数字前缀如 5+
+  (defun my/window-resize (delta)
+    "Resize the selected window by DELTA, height first, width as fallback."
+    (cond ((window-resizable-p nil delta)
+           (enlarge-window delta))
+          ((window-resizable-p nil delta t)
+           (enlarge-window delta t))
+          (t (message "当前窗口大小无法调整"))))
+  (defun my/window-larger (&optional n)
+    "Enlarge the selected window by N (default 1)."
+    (interactive "p")
+    (my/window-resize (or n 1)))
+  (defun my/window-smaller (&optional n)
+    "Shrink the selected window by N (default 1)."
+    (interactive "p")
+    (my/window-resize (- (or n 1))))
+  (define-key evil-normal-state-map (kbd "+") #'my/window-larger)
+  (define-key evil-normal-state-map (kbd "_") #'my/window-smaller)
+  (define-key evil-motion-state-map (kbd "+") #'my/window-larger)
+  (define-key evil-motion-state-map (kbd "_") #'my/window-smaller)
 
   ;; gc 注释/解注释（支持 gc{motion}、可视模式 gc、gcc 注释当前行）
   (evil-define-operator my/evil-comment (beg end)
@@ -654,6 +752,7 @@
   (define-key my/leader-map (kbd "b") #'fuzzy-buffers)           ; buffer 管理
   (define-key my/leader-map (kbd "l") #'whitespace-mode)         ; 空白字符显示
   (define-key my/leader-map (kbd "d") #'git-signs-show-hunk)    ; hunk diff 预览
+  (define-key my/leader-map (kbd "D") #'git-ediff-file)         ; 左右对照 diff
   (define-key evil-normal-state-map (kbd "SPC") my/leader-map)
   (define-key evil-visual-state-map (kbd "SPC") my/leader-map))
 
@@ -663,7 +762,7 @@
  ;; If you edit it by hand, you could mess it up, so be careful.
  ;; Your init file should contain only one such instance.
  ;; If there is more than one, they won't work right.
- '(package-selected-packages '(corfu evil typescript-mode)))
+ '(package-selected-packages '(corfu evil markdown-mode typescript-mode)))
 (custom-set-faces
  ;; custom-set-faces was added by Custom.
  ;; If you edit it by hand, you could mess it up, so be careful.

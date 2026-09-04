@@ -16,7 +16,7 @@
 ;;
 ;; In the tree buffer: RET/o opens, TAB/SPC toggles a directory,
 ;; - opens in a horizontal split, \\ in a vertical split, r refreshes,
-;; q quits.
+;; a creates a file/dir, d deletes, R renames/moves, q quits.
 ;;
 ;; No third-party dependencies. Project root detection falls back through
 ;; project.el -> vc -> projectile -> default-directory.
@@ -87,7 +87,8 @@ Falls back to `default-directory' when no project backend is bound."
 
 (defun project-tree--scan (dir depth &optional root)
   "Recursively scan DIR to DEPTH, return ((rel . type) ...).
-REL paths are relative to ROOT (defaults to DIR on the outer call)."
+REL paths are relative to ROOT (defaults to DIR on the outer call).
+返回顺序为前序遍历：每个目录的子孙紧跟在该目录之后。"
   (let ((root (or root dir))
         (result '())
         (files (directory-files dir 'full nil 'nosort)))
@@ -111,9 +112,8 @@ REL paths are relative to ROOT (defaults to DIR on the outer call)."
                  (type (if (file-directory-p full) 'dir 'file)))
             (push (cons rel type) result)
             (when (and (eq type 'dir) (> depth 0))
-              (setq result
-                    (append (project-tree--scan full (1- depth) root)
-                            result)))))))
+              (dolist (child (project-tree--scan full (1- depth) root))
+                (push child result)))))))
     (nreverse result)))
 
 (defun project-tree--all-files (root)
@@ -209,13 +209,28 @@ REL paths are relative to ROOT (defaults to DIR on the outer call)."
 
 ;;; Tree buffer
 
-(defun project-tree--refresh ()
-  "Re-render the tree buffer."
+(defun project-tree--refresh (&optional jump-rel)
+  "Re-render the tree buffer, keeping the cursor on the same node.
+JUMP-REL non-nil 时改为把光标移到该相对路径所在的行。"
   (with-current-buffer (get-buffer-create project-tree-buffer-name)
-    (let ((inhibit-read-only t))
+    (let ((inhibit-read-only t)
+          ;; 记下光标所在节点，重绘后跳回同一行
+          (rel (or jump-rel
+                   (and (derived-mode-p 'project-tree-mode)
+                        (get-text-property (line-beginning-position)
+                                           'project-tree-rel)))))
       (erase-buffer)
       (insert (mapconcat #'identity (project-tree--render) "\n"))
-      (goto-char (point-min)))))
+      (goto-char (point-min))
+      (when rel
+        (while (and (not (equal (get-text-property (line-beginning-position)
+                                                   'project-tree-rel)
+                                rel))
+                    (not (eobp)))
+          (forward-line 1)))
+      ;; erase+insert 会把各窗口的 window-point 重置到开头，显式同步回当前行
+      (dolist (win (get-buffer-window-list (current-buffer) nil t))
+        (set-window-point win (line-beginning-position))))))
 
 (defun project-tree--node-at-point ()
   "Return (FULL-PATH . TYPE) for the node at point."
@@ -239,6 +254,9 @@ REL paths are relative to ROOT (defaults to DIR on the outer call)."
     (define-key map (kbd "k") #'previous-line)
     (define-key map (kbd "g") #'project-tree-refresh)
     (define-key map (kbd "r") #'project-tree-refresh)
+    (define-key map (kbd "a") #'project-tree-add)
+    (define-key map (kbd "d") #'project-tree-delete)
+    (define-key map (kbd "R") #'project-tree-rename)
     (define-key map (kbd "q") #'quit-window)
     (define-key map (kbd "C-x f") #'project-tree-find-file)
     (define-key map (kbd "-") #'project-tree-open-other-window)
@@ -318,6 +336,115 @@ REL paths are relative to ROOT (defaults to DIR on the outer call)."
       (push full project-tree--expanded))
     (project-tree--refresh)))
 
+(defun project-tree--rescan ()
+  "Rescan the tree entries, keeping the expansion state."
+  (setq project-tree--entries
+        (project-tree--scan project-tree--root project-tree-max-depth)))
+
+(defun project-tree--parent-rel (full)
+  "Return the relative path of FULL's parent (\"\" when it is the root)."
+  (let ((parent (directory-file-name (file-name-directory full))))
+    (if (string= parent (directory-file-name project-tree--root))
+        ""
+      (file-relative-name parent project-tree--root))))
+
+(defun project-tree-add ()
+  "Create a new file or directory next to the node at point.
+光标在目录上时建到该目录里，在文件上时建到同级；输入以 / 结尾创建目录，
+中间的目录层级会自动创建。"
+  (interactive)
+  (let* ((node (project-tree--node-at-point))
+         (full (car node))
+         (type (cdr node))
+         (base (if (eq type 'dir)
+                   (file-name-as-directory full)
+                 (if (eq type 'root)
+                     (file-name-as-directory project-tree--root)
+                   (file-name-directory full))))
+         (name (read-string
+                (format "新建（相对 %s，以 / 结尾为目录）: "
+                        (directory-file-name
+                         (file-relative-name base project-tree--root))))))
+    (when (string-empty-p (string-trim name))
+      (user-error "名称不能为空"))
+    (let ((target (expand-file-name name base)))
+      (if (string-suffix-p "/" name)
+          (make-directory target t)
+        (make-directory (file-name-directory target) t)
+        (make-empty-file target))
+      ;; 展开从根到目标的所有祖先目录，让新条目可见
+      (let ((dir (file-name-directory target)))
+        (while (and dir (file-in-directory-p dir project-tree--root)
+                    (not (string= (directory-file-name dir)
+                                  (directory-file-name project-tree--root))))
+          (unless (member (directory-file-name dir) project-tree--expanded)
+            (push (directory-file-name dir) project-tree--expanded))
+          (setq dir (file-name-directory (directory-file-name dir)))))
+      (project-tree--rescan)
+      (project-tree--refresh
+       (file-relative-name (directory-file-name target) project-tree--root))
+      (message "已创建 %s" (file-relative-name target project-tree--root)))))
+
+(defun project-tree-delete ()
+  "Delete the file or directory at point (asks for confirmation)."
+  (interactive)
+  (let* ((node (project-tree--node-at-point))
+         (full (car node))
+         (type (cdr node)))
+    (when (eq type 'root)
+      (user-error "不能删除项目根目录"))
+    (when (y-or-n-p (if (eq type 'dir)
+                        (format "删除目录 %s 及其全部内容？" full)
+                      (format "删除文件 %s？" full)))
+      (if (eq type 'dir)
+          (delete-directory full t)
+        (delete-file full))
+      ;; 清理指向已删除目录的展开状态
+      (let ((prefix (concat full "/")))
+        (setq project-tree--expanded
+              (cl-remove-if (lambda (d) (or (string= d full)
+                                            (string-prefix-p prefix d)))
+                            project-tree--expanded)))
+      (project-tree--rescan)
+      ;; 光标移到被删节点的父级
+      (project-tree--refresh (project-tree--parent-rel full))
+      (message "已删除 %s" full))))
+
+(defun project-tree-rename ()
+  "Rename/move the node at point (like mv); creates missing target parents."
+  (interactive)
+  (let* ((node (project-tree--node-at-point))
+         (full (car node))
+         (type (cdr node)))
+    (when (eq type 'root)
+      (user-error "不能重命名项目根目录"))
+    (let* ((default-directory (file-name-directory full))
+           (new-full (expand-file-name
+                      (read-file-name
+                       (format "移动/重命名 %s → " (file-name-nondirectory full))
+                       default-directory nil nil
+                       (file-name-nondirectory full)))))
+      (when (string= (directory-file-name new-full) (directory-file-name full))
+        (user-error "路径没有变化"))
+      (when (file-exists-p new-full)
+        (user-error "目标已存在: %s" new-full))
+      (make-directory (file-name-directory new-full) t)
+      (rename-file full new-full)
+      ;; 目录移动后，同步展开状态里的旧路径
+      (when (eq type 'dir)
+        (let ((old (directory-file-name full))
+              (new (directory-file-name new-full)))
+          (setq project-tree--expanded
+                (mapcar (lambda (d)
+                          (cond ((string= d old) new)
+                                ((string-prefix-p (concat old "/") d)
+                                 (concat new "/" (substring d (1+ (length old)))))
+                                (t d)))
+                        project-tree--expanded))))
+      (project-tree--rescan)
+      (project-tree--refresh (file-relative-name new-full project-tree--root))
+      (message "已移动 %s → %s" full new-full))))
+
 (defun project-tree-refresh ()
   "Rescan the project and re-render."
   (interactive)
@@ -336,33 +463,33 @@ REL paths are relative to ROOT (defaults to DIR on the outer call)."
 
 (defun project-tree--fuzzy-score (query candidate)
   "Score CANDIDATE against fuzzy QUERY. Higher is better, or nil."
-  (let* ((q query)
-         (c candidate)
-         (score 0)
-         (last-match nil)
-         (ok t))
-    (when (string= query "")
-      (cl-return-from project-tree--fuzzy-score 0))
-    (while (and ok (not (string= q "")))
-      (let* ((qc (aref q 0))
-             (rest-q (substring q 1))
-             (found nil)
-             (pos 0))
-        (while (and (not found) (< pos (length c)))
-          (when (char-equal qc (aref c pos))
-            (setq found t)
-            (let ((bonus (cond
-                          ((and last-match (memq (aref c pos) '(?_ ?\s ?- ?/ ?.)))
-                           10)
-                          (t 1))))
-              (setq score (+ score bonus (max 0 (- 5 pos))))))
-          (setq pos (1+ pos)))
-        (if found
-            (progn (setq c (substring c pos))
-                   (setq q rest-q)
-                   (setq last-match t))
-          (setq ok nil))))
-    (when ok (- score (length candidate)))))
+  (if (string= query "")
+      0
+    (let* ((q query)
+           (c candidate)
+           (score 0)
+           (last-match nil)
+           (ok t))
+      (while (and ok (not (string= q "")))
+        (let* ((qc (aref q 0))
+               (rest-q (substring q 1))
+               (found nil)
+               (pos 0))
+          (while (and (not found) (< pos (length c)))
+            (when (char-equal qc (aref c pos))
+              (setq found t)
+              (let ((bonus (cond
+                            ((and last-match (memq (aref c pos) '(?_ ?\s ?- ?/ ?.)))
+                             10)
+                            (t 1))))
+                (setq score (+ score bonus (max 0 (- 5 pos))))))
+            (setq pos (1+ pos)))
+          (if found
+              (progn (setq c (substring c pos))
+                     (setq q rest-q)
+                     (setq last-match t))
+            (setq ok nil))))
+      (when ok (- score (length candidate))))))
 
 (defun project-tree--candidates (root)
   "Build completion table for fuzzy-finding files under ROOT."
